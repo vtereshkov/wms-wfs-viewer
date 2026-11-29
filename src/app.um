@@ -14,6 +14,7 @@ import (
 
 	"features.um"
 	"geo.um"
+	"gml.um"
 	"net.um"
 	"ows.um"
 	"tiles.um"
@@ -33,6 +34,10 @@ const (
 	fontSize = 16
 	clickDistance = 4           // Pixels the mouse may move between pressing and releasing for a click
 	zoomStep = 1.25
+	maxSearchSpan = 10000.0     // Meters. Searches are restricted to the view, which must be smaller, so that the servers answer quickly
+	maxSearchResults = 20       // Per layer
+	minResultSpan = 200.0       // Meters. A search result is shown at least this much across
+	findWidth = 64
 	cacheDir = "cache"
 	serversFile = "servers.xml"
 
@@ -68,6 +73,13 @@ type (
 		showBaseMap: bool
 		selection, hover: features::Selection
 		hoverVertex: int                // Vertex of the selected feature under the mouse, or -1
+		measures: gml::Measures         // Of the selected feature
+
+		searchBox: ui::TextBox
+		searchRequest: int              // Number of the latest search. Results of earlier ones are ignored
+		searching: bool
+		results: []features::Selection
+		result: int                     // Index of the result shown
 
 		ft: ui::Font
 		style: ui::Style
@@ -85,6 +97,14 @@ type (
 		app: ^App
 		session: int
 		server: Server
+	}
+
+	SearchJob = struct {
+		app: ^App
+		session, request: int
+		text: str
+		box: geo::Box               // The view
+		layers: []int               // The visible layers
 	}
 )
 
@@ -107,6 +127,14 @@ fn grouped(x: real, decimals: int): str {
 		res = slice(s, start, i) + (i < dot ? "'" : "") + res
 	}
 	return (x < 0 ? "-" : "") + res
+}
+
+fn formatArea(a: real): str {
+	return a < 1e6 ? grouped(a, 1) + " m²" : grouped(a / 1e6, 2) + " km²"
+}
+
+fn formatLength(l: real): str {
+	return l < 1e4 ? grouped(l, 1) + " m" : grouped(l / 1e3, 2) + " km"
 }
 
 fn (this: ^App) formatCoords(p: geo::Point): str {
@@ -290,6 +318,8 @@ fn (this: ^App) disconnect*() {
 	this.selection = features::noSelection()
 	this.hover = features::noSelection()
 	this.hoverVertex = -1
+	this.searching = false
+	this.results = {}
 	this.net.cancelAll()
 }
 
@@ -312,6 +342,128 @@ fn (this: ^App) connect*(index: int) {
 	this.connecting = true
 	this.net.report("Connecting to " + server.name)
 	this.net.post(CapsJob{this, this.session, server}, true)
+}
+
+// Selection and search
+
+fn (this: ^App) select(sel: features::Selection) {
+	this.selection = sel
+	this.infoScroll = 0
+	if sel.layer >= 0 {
+		this.measures = sel.feature.measure(this.crs)
+	}
+}
+
+// Selects search result `index` and shows it in its surroundings
+fn (this: ^App) showResult(index: int) {
+	this.result = index
+	this.select(this.results[index])
+
+	box := this.selection.feature.box.scaled(1.5)
+	minSize := minResultSpan / this.crs.metersPerUnit()
+	c := box.center()
+	w, h := box.width() > minSize ? box.width() : minSize, box.height() > minSize ? box.height() : minSize
+	this.view.fit({{c.x - w / 2, c.y - h / 2}, {c.x + w / 2, c.y + h / 2}})
+}
+
+fn (this: ^SearchJob) run(w: ^net::Worker) {
+	w.task = "Search"
+	app := this.app
+	results := []features::Selection{}
+	truncated := false
+
+	for _, i in this.layers {
+		if w.cancelled() || this.session != app.session || this.request != app.searchRequest {
+			return
+		}
+		layer := &app.layers.layers[i]
+		wfs := &app.layers.wfs
+
+		// The searchable properties are read once per layer
+		if layer.schema == null {
+			doc, err := ows::fetchXml(w, wfs.schemaUrl(layer.name))
+			if err.code == 0 {
+				var schema: ows::Schema
+				schema, err = ows::readSchema(&doc, layer.name)
+				if err.code == 0 {
+					layer.schema = new(ows::Schema, schema)
+				}
+			}
+			if w.cancelled() || this.session != app.session || this.request != app.searchRequest {
+				return
+			}
+			if err.code != 0 {
+				app.net.report(sprintf("%s: %s", layer.title, err.msg))
+				continue
+			}
+		}
+
+		body := wfs.searchRequest(layer.name, layer.schema, app.crs, this.box, this.text, maxSearchResults)
+		if body == "" {
+			continue
+		}
+
+		doc, err := ows::fetchXml(w, wfs.getFeatureUrl, body)
+		var found: []gml::Feature
+		if err.code == 0 {
+			found, err = gml::parse(&doc, app.crs.latFirst())
+		}
+		if w.cancelled() || this.session != app.session || this.request != app.searchRequest {
+			return
+		}
+		if err.code != 0 {
+			app.net.report(sprintf("%s: %s", layer.title, err.msg))
+			continue
+		}
+
+		for _, f in found {
+			results = append(results, features::Selection{i, f, -1})
+		}
+		truncated = truncated || len(found) >= maxSearchResults
+	}
+
+	app.searching = false
+	app.results = results
+	if len(results) == 0 {
+		app.net.report(sprintf("No features with \"%s\" in the view", this.text))
+		return
+	}
+	app.net.report(sprintf("%d%s found", len(results), truncated ? "+" : ""))
+	app.showResult(0)
+}
+
+// Searches the visible layers within the view for the features with a property equal to `text`
+fn (this: ^App) search*(text: str) {
+	if text == "" {
+		return
+	}
+	if this.layers.wfs.version < "2" {
+		this.net.report("Searching needs WFS 2.0")
+		return
+	}
+
+	visible := []int{}
+	for i, layer in this.layers.layers {
+		if layer.visible {
+			visible = append(visible, i)
+		}
+	}
+	if len(visible) == 0 {
+		this.net.report("Turn on the feature layers to search in")
+		return
+	}
+
+	box := this.view.box()
+	if box.width() * this.crs.metersPerUnit() > maxSearchSpan || box.height() * this.crs.metersPerUnit() > maxSearchSpan {
+		this.net.report(sprintf("Zoom in to a view smaller than %s km to search", grouped(maxSearchSpan / 1000, 0)))
+		return
+	}
+
+	this.searchRequest++
+	this.searching = true
+	this.results = {}
+	this.net.report(sprintf("Searching for \"%s\"", text))
+	this.net.post(SearchJob{this, this.session, this.searchRequest, text, box, visible}, true)
 }
 
 // Panels
@@ -455,6 +607,31 @@ fn (this: ^App) layoutPanel(gui: ^ui::Gui) {
 	}
 
 	if this.layers != null {
+		// The search box, and the result shown, with buttons to step through the results.
+		// Enter starts a search too, as there is no other text to type
+		gui.label("Search", {centerY: true})
+		cellRow(gui, {width - findWidth - padding, findWidth})
+		gui.textBox(&this.searchBox)
+		find := captionButton(gui, "Find", !this.searching)
+		gui.popContainer()
+		if !this.searching && (find || gui.isEval && input::isJustPressed(.enter)) {
+			this.search(std::trim(this.searchBox.getBuf()))
+		}
+
+		if this.searching {
+			gui.label(" Searching…", {centerY: true})
+		} else if len(this.results) > 0 {
+			cellRow(gui, {rowHeight, width - 2 * rowHeight - 2 * padding, rowHeight})
+			if captionButton(gui, "<", this.result > 0) {
+				this.showResult(this.result - 1)
+			}
+			gui.label(sprintf("Result %d of %d", this.result + 1, len(this.results)), {centerX: true, centerY: true})
+			if captionButton(gui, ">", this.result < len(this.results) - 1) {
+				this.showResult(this.result + 1)
+			}
+			gui.popContainer()
+		}
+
 		gui.label(sprintf("Feature layers (%d)", len(this.layers.layers)), {centerY: true})
 		this.layoutLayerList(gui, height - padding - gui.getDims().y)
 	}
@@ -489,6 +666,13 @@ fn (this: ^App) layoutInfo(gui: ^ui::Gui) {
 		gui.label(" " + kind, {centerY: true})
 	} else {
 		gui.label(sprintf(" %s  ·  %d vertices", kind, numVertices), {centerY: true})
+	}
+
+	if m := &this.measures; m.area > 0 || m.perimeter > 0 {
+		gui.label(sprintf(" Area %s  ·  perimeter %s", formatArea(m.area), formatLength(m.perimeter)), {centerY: true})
+	}
+	if this.measures.length > 0 {
+		gui.label(" Length " + formatLength(this.measures.length), {centerY: true})
 	}
 
 	// The watched point: the vertex selected on the map, or the point itself, or the center
@@ -570,8 +754,7 @@ fn (this: ^App) handleMapInput() {
 				if vertex := this.selection.pickVertex(&this.view, mouse); vertex >= 0 {
 					this.selection.vertex = vertex
 				} else {
-					this.selection = this.layers.pick(&this.view, mouse)
-					this.infoScroll = 0
+					this.select(this.layers.pick(&this.view, mouse))
 				}
 			}
 		}

@@ -121,12 +121,16 @@ fn (this: ^Net) numBusy*(): int {
 	return n
 }
 
-// Sends a GET request and yields until the response arrives. To be called from a job
-fn (this: ^Worker) fetch*(url: str): (http::Response, std::Err) {
+// Sends a GET request, or a POST request if there is an XML `body`, and yields until the response arrives. To be called from a job
+fn (this: ^Worker) fetch*(url: str, body: str = ""): (http::Response, std::Err) {
 	this.net.numRequests++
 	started := std::time()
 
-	request := http::requestAsync({url: url})
+	r := http::Request{url: url}
+	if body != "" {
+		r = {method: .post, url: url, headers: {"Content-Type": "application/xml"}, body: []char(body)}
+	}
+	request := http::requestAsync(r)
 	for true {
 		resp, err := request.poll()
 

@@ -166,6 +166,13 @@ type Crs* = struct {
 	epsg: int
 }
 
+fn utmZoneAt(lon: real): int {
+	zone := floor((lon + 180) / 6) + 1
+	if zone < 1 {zone = 1}
+	if zone > 60 {zone = 60}
+	return zone
+}
+
 // In the order of preference for the data around `center` ({lon, lat}): Swiss LV95, the local UTM zone and its neighbors,
 // Web Mercator, WGS 84. LV95 is only offered in Switzerland, since its formulas are invalid elsewhere and some servers
 // list every CRS. The neighboring zones are offered, since a country often uses one zone for all its data
@@ -175,10 +182,7 @@ fn candidateCrs*(center: Point): []Crs {
 		res = append(res, Crs{2056})
 	}
 
-	zone := floor((center.x + 180) / 6) + 1
-	if zone < 1 {zone = 1}
-	if zone > 60 {zone = 60}
-
+	zone := utmZoneAt(center.x)
 	for _, z in []int{zone, zone - 1, zone + 1} {
 		if z >= 1 && z <= 60 {
 			res = append(res, center.y >= 0 ? []Crs{{32600 + z}, {25800 + z}} : []Crs{{32700 + z}})
@@ -267,6 +271,16 @@ fn (this: ^Crs) fromWgs84*(p: Point): Point {
 			return {p.x * deg * r, r * log(sin(std::pi / 4 + p.y * deg / 2) / cos(std::pi / 4 + p.y * deg / 2))}
 	}
 	return p
+}
+
+// A CRS for measuring lengths and areas around `p`: this one if its units are meters on the ground, otherwise
+// the local UTM zone. Web Mercator meters are only true on the equator
+fn (this: ^Crs) measuringCrs*(p: Point): Crs {
+	if zone, _ := this.utmZone(); zone > 0 || this.epsg == 2056 {
+		return this^
+	}
+	ll := this.toWgs84(p)
+	return {(ll.y >= 0 ? 32600 : 32700) + utmZoneAt(ll.x)}
 }
 
 // Converts a {lon, lat} box to this CRS

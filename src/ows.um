@@ -30,6 +30,13 @@ type Wfs* = struct {
 	featureTypes: []FeatureType
 }
 
+// The properties of a feature type that a search compares with a text, as described by the WFS
+type Schema* = struct {
+	namespace: str              // Of the feature type and its properties
+	geometry: str               // The property that restricts the search to an area, or empty
+	texts, numbers: []str       // Local names of the text and number properties
+}
+
 // URLs
 
 fn encode*(s: str): str {
@@ -275,6 +282,152 @@ fn (this: ^Wfs) featureUrl*(typeName: str, crs: geo::Crs, box: geo::Box, count: 
 		this.version, v2 ? "TYPENAMES" : "TYPENAME", encode(typeName), v2 ? "COUNT" : "MAXFEATURES", count, srs, bboxParam(box, v11 && crs.latFirst()), srs))
 }
 
+fn (this: ^Wfs) schemaUrl*(typeName: str): str {
+	return withParams(this.getFeatureUrl, sprintf("SERVICE=WFS&VERSION=%s&REQUEST=DescribeFeatureType&%s=%s",
+		this.version, this.version >= "2" ? "TYPENAMES" : "TYPENAME", encode(typeName)))
+}
+
+// The kind of a value of an XML Schema type, following simple type restrictions: 't' for text, 'n' for number, 0 for others
+fn valueKind(typeName: str, restrictions: map[str]str): char {
+	_, t := xml::splitName(typeName)
+	for depth := 0; depth < 4; depth++ {
+		for _, s in []str{"string", "normalizedString", "token", "anyURI"} {
+			if t == s {return 't'}
+		}
+		for _, s in []str{"integer", "int", "long", "short", "byte", "decimal", "double", "float", "nonNegativeInteger",
+			"positiveInteger", "unsignedLong", "unsignedInt", "unsignedShort", "unsignedByte"} {
+			if t == s {return 'n'}
+		}
+		if !validkey(restrictions, t) {
+			break
+		}
+		t = restrictions[t]
+	}
+	return char(0)
+}
+
+fn (this: ^Schema) readProperties(node: ^xml::Node, restrictions: map[str]str) {
+	for _, c^ in node.children {
+		if c.name == "complexContent" || c.name == "extension" || c.name == "sequence" || c.name == "choice" || c.name == "all" {
+			this.readProperties(c, restrictions)
+			continue
+		}
+		if c.name != "element" {
+			continue
+		}
+
+		name, t := c.attr("name"), c.attr("type")
+		if r := c.path("simpleType/restriction"); t == "" && r != null {
+			t = r.attr("base")
+		}
+
+		prefix, local := xml::splitName(t)
+		if prefix == "gml" && std::find(local, "PropertyType") >= 0 && !std::startswith(local, "Time") && this.geometry == "" {
+			this.geometry = name
+		}
+
+		switch valueKind(t, restrictions) {
+		case 't': this.texts = append(this.texts, name)
+		case 'n': this.numbers = append(this.numbers, name)
+		}
+	}
+}
+
+// Reads the properties of a feature type from the XML Schema returned by DescribeFeatureType
+fn readSchema*(doc: ^xml::Node, typeName: str): (Schema, std::Err) {
+	root := doc.child("schema")
+	if root == null {
+		return {}, std::error(1, "Not an XML Schema")
+	}
+
+	restrictions := map[str]str{}
+	for _, st in root.childrenNamed("simpleType") {
+		if r := st.child("restriction"); r != null {
+			_, base := xml::splitName(r.attr("base"))
+			restrictions[st.attr("name")] = base
+		}
+	}
+
+	// The element of the feature type and its complex type, named or inline
+	_, local := xml::splitName(typeName)
+	var ct: ^xml::Node
+	for _, el in root.childrenNamed("element") {
+		if el.attr("name") != local {
+			continue
+		}
+		ct = el.child("complexType")
+		_, typeLocal := xml::splitName(el.attr("type"))
+		for _, c in root.childrenNamed("complexType") {
+			if c.attr("name") == typeLocal {
+				ct = c
+			}
+		}
+	}
+	if ct == null {
+		return {}, std::error(1, "No schema for " + typeName)
+	}
+
+	schema := Schema{namespace: root.attr("targetNamespace")}
+	schema.readProperties(ct, restrictions)
+	return schema, {}
+}
+
+fn isNumber(s: str): bool {
+	digits, dots := 0, 0
+	for i, c in s {
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if c == '.' {
+			dots++
+		} else if !(i == 0 && (c == '-' || c == '+')) {
+			return false
+		}
+	}
+	return digits > 0 && dots <= 1
+}
+
+// A WFS 2.0 GetFeature request, to be posted, for at most `count` features in `box` with a text property equal to `text`,
+// or with a number property equal to it if it is a number. Returns an empty string if there is no such property
+fn (this: ^Wfs) searchRequest*(typeName: str, schema: ^Schema, crs: geo::Crs, box: geo::Box, text: str, count: int): str {
+	props := schema.texts
+	if isNumber(text) {
+		props = append(copy(props), schema.numbers)
+	}
+	if len(props) == 0 {
+		return ""
+	}
+
+	// The properties are qualified with the prefix of the type, which some servers require
+	prefix, local := xml::splitName(typeName)
+	if prefix == "" {
+		prefix = "ft"
+	}
+
+	cond := ""
+	for _, p in props {
+		cond += sprintf("<fes:PropertyIsEqualTo><fes:ValueReference>%s:%s</fes:ValueReference><fes:Literal>%s</fes:Literal></fes:PropertyIsEqualTo>",
+			prefix, p, xml::escape(text))
+	}
+	if len(props) > 1 {
+		cond = "<fes:Or>" + cond + "</fes:Or>"
+	}
+
+	if schema.geometry != "" {
+		lower, upper := box.min, box.max
+		if crs.latFirst() {
+			lower, upper = geo::Point{lower.y, lower.x}, geo::Point{upper.y, upper.x}
+		}
+		cond = sprintf(`<fes:And><fes:BBOX><fes:ValueReference>%s:%s</fes:ValueReference><gml:Envelope srsName="%s">` +
+			`<gml:lowerCorner>%f %f</gml:lowerCorner><gml:upperCorner>%f %f</gml:upperCorner></gml:Envelope></fes:BBOX>%s</fes:And>`,
+			prefix, schema.geometry, crs.urn(), lower.x, lower.y, upper.x, upper.y, cond)
+	}
+
+	return sprintf(`<wfs:GetFeature xmlns:wfs="http://www.opengis.net/wfs/2.0" xmlns:fes="http://www.opengis.net/fes/2.0" ` +
+		`xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:%s="%s" service="WFS" version="2.0.0" count="%d">` +
+		`<wfs:Query typeNames="%s:%s" srsName="%s"><fes:Filter>%s</fes:Filter></wfs:Query></wfs:GetFeature>`,
+		prefix, xml::escape(schema.namespace), count, prefix, local, crs.urn(), cond)
+}
+
 // Returns the link to the next page of a WFS 2.0 GetFeature response requested from `requestUrl`,
 // or an empty string if there is none
 fn nextPageUrl*(doc: ^xml::Node, requestUrl: str): str {
@@ -295,9 +448,9 @@ fn exceptionText*(doc: ^xml::Node): str {
 	return ""
 }
 
-// Fetches an XML document, treating OGC exception reports as errors. To be called from a job
-fn fetchXml*(w: ^net::Worker, url: str): (xml::Node, std::Err) {
-	resp, err := w.fetch(url)
+// Fetches an XML document, by posting `body` if there is one, treating OGC exception reports as errors. To be called from a job
+fn fetchXml*(w: ^net::Worker, url: str, body: str = ""): (xml::Node, std::Err) {
+	resp, err := w.fetch(url, body)
 	if err.code != 0 {
 		return {}, err
 	}

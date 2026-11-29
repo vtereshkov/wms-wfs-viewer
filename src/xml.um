@@ -91,7 +91,24 @@ fn unescape(s: str): str {
 	return res + slice(s, start)
 }
 
-fn splitName(qname: str): (str, str) {
+// Replaces the characters that cannot appear as such in XML text or attribute values
+fn escape*(s: str): str {
+	res := ""
+	for _, c in s {
+		switch c {
+		case '&': res += "&amp;"
+		case '<': res += "&lt;"
+		case '>': res += "&gt;"
+		case '"': res += "&quot;"
+		case '\'': res += "&apos;"
+		default: res += str(c)
+		}
+	}
+	return res
+}
+
+// Splits a qualified name into its prefix, which may be empty, and its local name
+fn splitName*(qname: str): (str, str) {
 	for i := len(qname) - 1; i >= 0; i-- {
 		if qname[i] == ':' {
 			return slice(qname, 0, i), slice(qname, i + 1)

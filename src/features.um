@@ -46,6 +46,7 @@ type (
 		request: int            // Number of the latest request. Responses to earlier requests are ignored
 		truncated: bool         // The server had more features than requested
 		error: str
+		schema: ^ows::Schema    // Read when the layer is first searched
 	}
 
 	Selection* = struct {
