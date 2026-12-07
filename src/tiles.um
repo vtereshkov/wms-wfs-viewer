@@ -228,6 +228,7 @@ fn (this: ^Tiles) drawLevel(view: ^view::View, level: int, request: bool) {
 					if request && std::time() - tile.failedAt > retryDelay {
 						this.tiles = delete(this.tiles, key)
 					}
+				default:
 			}
 		}
 	}
