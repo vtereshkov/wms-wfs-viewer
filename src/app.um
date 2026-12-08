@@ -146,7 +146,7 @@ fn (this: ^App) formatCoords(p: geo::Point): str {
 
 fn (this: ^App) formatWgs84(p: geo::Point): str {
 	ll := this.crs.toWgs84(p)
-	return sprintf("%.6f° N  %.6f° E", ll.y, ll.x)
+	return sprintf("%.6f° N  %.6f° E", ll.lat, ll.lon)
 }
 
 // Shortens the text with an ellipsis to fit into `width` pixels
@@ -178,7 +178,7 @@ fn supportsCrs(wfs: ^ows::Wfs, epsg: int): bool {
 fn (this: ^App) setup(wms: ^ows::Wms, wfs: ^ows::Wfs): bool {
 	// The extent comes first, since the preferred CRS depends on where the data are. The features are preferred,
 	// since the base map may come from another server and cover a much larger area
-	extent := geo::emptyBox()
+	extent := geo::emptyLonLatBox()
 	if wfs != null {
 		extent = wfs.typicalExtent()
 	}

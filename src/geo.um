@@ -87,7 +87,33 @@ fn (this: ^Box) scaled*(factor: real): Box {
 	return {{c.x - hw, c.y - hh}, {c.x + hw, c.y + hh}}
 }
 
-// Coordinate reference systems. Geographic coordinates are always stored as {lon, lat}
+// Geographic coordinates in degrees on WGS 84. A type of their own keeps them apart from map coordinates
+
+type LonLat* = struct {
+	lon, lat: real
+}
+
+type LonLatBox* = struct {
+	min, max: LonLat
+}
+
+fn emptyLonLatBox*(): LonLatBox {
+	return {{huge, huge}, {-huge, -huge}}
+}
+
+fn (this: ^LonLatBox) isEmpty*(): bool {
+	return this.min.lon > this.max.lon || this.min.lat > this.max.lat
+}
+
+fn (this: ^LonLatBox) center*(): LonLat {
+	return {(this.min.lon + this.max.lon) / 2, (this.min.lat + this.max.lat) / 2}
+}
+
+fn (this: ^LonLatBox) contains*(ll: LonLat): bool {
+	return ll.lon >= this.min.lon && ll.lon <= this.max.lon && ll.lat >= this.min.lat && ll.lat <= this.max.lat
+}
+
+// Coordinate reference systems
 
 const deg = std::pi / 180.0
 
@@ -121,14 +147,14 @@ fn meridianArc(lat: real): real {
 		35 * e6 / 3072 * sin(6 * lat))
 }
 
-fn utmFromWgs84(p: Point, zone: int, south: bool): Point {
-	lat := p.y * deg
+fn utmFromWgs84(ll: LonLat, zone: int, south: bool): Point {
+	lat := ll.lat * deg
 	s, c := sin(lat), cos(lat)
 
 	n := utmA / sqrt(1 - utmE2 * s * s)
 	t := s * s / (c * c)
 	cc := utmEp2 * c * c
-	a := c * (p.x * deg - centralMeridian(zone))
+	a := c * (ll.lon * deg - centralMeridian(zone))
 	a2 := a * a
 
 	x := utmK0 * n * a * (1 + a2 / 6 * ((1 - t + cc) + a2 / 20 * (5 - 18 * t + t * t + 72 * cc - 58 * utmEp2)))
@@ -137,7 +163,7 @@ fn utmFromWgs84(p: Point, zone: int, south: bool): Point {
 	return {utmFalseEasting + x, south ? utmFalseNorthing + y : y}
 }
 
-fn utmToWgs84(p: Point, zone: int, south: bool): Point {
+fn utmToWgs84(p: Point, zone: int, south: bool): LonLat {
 	x := p.x - utmFalseEasting
 	y := south ? p.y - utmFalseNorthing : p.y
 
@@ -173,19 +199,19 @@ fn utmZoneAt(lon: real): int {
 	return zone
 }
 
-// In the order of preference for the data around `center` ({lon, lat}): Swiss LV95, the local UTM zone and its neighbors,
+// In the order of preference for the data around `center`: Swiss LV95, the local UTM zone and its neighbors,
 // Web Mercator, WGS 84. LV95 is only offered in Switzerland, since its formulas are invalid elsewhere and some servers
 // list every CRS. The neighboring zones are offered, since a country often uses one zone for all its data
-fn candidateCrs*(center: Point): []Crs {
+fn candidateCrs*(center: LonLat): []Crs {
 	res := []Crs{}
-	if switzerland := Box{{5.96, 45.82}, {10.49, 47.81}}; switzerland.contains(center) {
+	if switzerland := LonLatBox{{5.96, 45.82}, {10.49, 47.81}}; switzerland.contains(center) {
 		res = append(res, Crs{2056})
 	}
 
-	zone := utmZoneAt(center.x)
+	zone := utmZoneAt(center.lon)
 	for _, z in []int{zone, zone - 1, zone + 1} {
 		if z >= 1 && z <= 60 {
-			res = append(res, center.y >= 0 ? []Crs{{32600 + z}, {25800 + z}} : []Crs{{32700 + z}})
+			res = append(res, center.lat >= 0 ? []Crs{{32600 + z}, {25800 + z}} : []Crs{{32700 + z}})
 		}
 	}
 	return append(res, []Crs{{3857}, {4326}})
@@ -232,7 +258,7 @@ fn (this: ^Crs) utmZone*(): (int, bool) {
 	return 0, false
 }
 
-fn (this: ^Crs) toWgs84*(p: Point): Point {
+fn (this: ^Crs) toWgs84*(p: Point): LonLat {
 	if zone, south := this.utmZone(); zone > 0 {
 		return utmToWgs84(p, zone, south)
 	}
@@ -250,27 +276,27 @@ fn (this: ^Crs) toWgs84*(p: Point): Point {
 			const r = 6378137.0
 			return {p.x / r / deg, (2 * atan(exp(p.y / r)) - std::pi / 2) / deg}
 	}
-	return p
+	return {p.x, p.y}
 }
 
-fn (this: ^Crs) fromWgs84*(p: Point): Point {
+fn (this: ^Crs) fromWgs84*(ll: LonLat): Point {
 	if zone, south := this.utmZone(); zone > 0 {
-		return utmFromWgs84(p, zone, south)
+		return utmFromWgs84(ll, zone, south)
 	}
 
 	switch this.epsg {
 		case 2056:
-			lat := (p.y * 3600 - 169028.66) / 10000
-			lon := (p.x * 3600 - 26782.5) / 10000
+			lat := (ll.lat * 3600 - 169028.66) / 10000
+			lon := (ll.lon * 3600 - 26782.5) / 10000
 			e := 2600072.37 + 211455.93 * lon - 10938.51 * lon * lat - 0.36 * lon * lat * lat - 44.54 * lon * lon * lon
 			n := 1200147.07 + 308807.95 * lat + 3745.25 * lon * lon + 76.63 * lat * lat - 194.56 * lon * lon * lat + 119.79 * lat * lat * lat
 			return {e, n}
 
 		case 3857:
 			const r = 6378137.0
-			return {p.x * deg * r, r * log(sin(std::pi / 4 + p.y * deg / 2) / cos(std::pi / 4 + p.y * deg / 2))}
+			return {ll.lon * deg * r, r * log(sin(std::pi / 4 + ll.lat * deg / 2) / cos(std::pi / 4 + ll.lat * deg / 2))}
 	}
-	return p
+	return {ll.lon, ll.lat}
 }
 
 // A CRS for measuring lengths and areas around `p`: this one if its units are meters on the ground, otherwise
@@ -280,13 +306,12 @@ fn (this: ^Crs) measuringCrs*(p: Point): Crs {
 		return this^
 	}
 	ll := this.toWgs84(p)
-	return {(ll.y >= 0 ? 32600 : 32700) + utmZoneAt(ll.x)}
+	return {(ll.lat >= 0 ? 32600 : 32700) + utmZoneAt(ll.lon)}
 }
 
-// Converts a {lon, lat} box to this CRS
-fn (this: ^Crs) boxFromWgs84*(b: Box): Box {
+fn (this: ^Crs) boxFromWgs84*(b: LonLatBox): Box {
 	res := emptyBox()
-	for _, corner in []Point{b.min, b.max, {b.min.x, b.max.y}, {b.max.x, b.min.y}} {
+	for _, corner in []LonLat{b.min, b.max, {b.min.lon, b.max.lat}, {b.max.lon, b.min.lat}} {
 		res.add(this.fromWgs84(corner))
 	}
 	return res

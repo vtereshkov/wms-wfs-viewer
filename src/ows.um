@@ -15,13 +15,13 @@ type Wms* = struct {
 	format: str
 	layer, title: str           // The first named layer, used as the base map
 	crs: map[int]bool           // Supported EPSG codes
-	extent: geo::Box            // {lon, lat}
+	extent: geo::LonLatBox
 }
 
 type FeatureType* = struct {
 	name, title: str
 	crs: map[int]bool
-	extent: geo::Box            // {lon, lat}
+	extent: geo::LonLatBox
 }
 
 type Wfs* = struct {
@@ -113,7 +113,7 @@ fn readCrs(crs: map[int]bool, text: str) {
 	}
 }
 
-fn readCorner(text: str): geo::Point {
+fn readCorner(text: str): geo::LonLat {
 	coords := strings::split(std::trim(text), " ")
 	if len(coords) < 2 {
 		return {}
@@ -159,7 +159,7 @@ fn parseWms*(doc: ^xml::Node, capsUrl: str): (Wms, std::Err) {
 		return {}, std::error(1, "Not a WMS capabilities document")
 	}
 
-	wms := Wms{version: root.attr("version"), crs: {}, extent: geo::emptyBox()}
+	wms := Wms{version: root.attr("version"), crs: {}, extent: geo::emptyLonLatBox()}
 
 	getMap := root.path("Capability/Request/GetMap")
 	if getMap == null {
@@ -212,7 +212,7 @@ fn parseWfs*(doc: ^xml::Node, capsUrl: str): (Wfs, std::Err) {
 
 	if list := root.child("FeatureTypeList"); list != null {
 		for _, ft in list.childrenNamed("FeatureType") {
-			featureType := FeatureType{name: ft.childText("Name"), title: ft.childText("Title"), crs: {}, extent: geo::emptyBox()}
+			featureType := FeatureType{name: ft.childText("Name"), title: ft.childText("Title"), crs: {}, extent: geo::emptyLonLatBox()}
 			if featureType.title == "" {
 				featureType.title = featureType.name
 			}
@@ -238,25 +238,25 @@ fn parseWfs*(doc: ^xml::Node, capsUrl: str): (Wfs, std::Err) {
 
 // The typical extent of the feature types: the median of each bound. Some servers advertise a few wrong
 // or very large extents, which would spoil their union
-fn (this: ^Wfs) typicalExtent*(): geo::Box {
-	minX, minY, maxX, maxY := []real{}, []real{}, []real{}, []real{}
+fn (this: ^Wfs) typicalExtent*(): geo::LonLatBox {
+	minLon, minLat, maxLon, maxLat := []real{}, []real{}, []real{}, []real{}
 	for _, ft in this.featureTypes {
 		if !ft.extent.isEmpty() {
-			minX = append(minX, ft.extent.min.x)
-			minY = append(minY, ft.extent.min.y)
-			maxX = append(maxX, ft.extent.max.x)
-			maxY = append(maxY, ft.extent.max.y)
+			minLon = append(minLon, ft.extent.min.lon)
+			minLat = append(minLat, ft.extent.min.lat)
+			maxLon = append(maxLon, ft.extent.max.lon)
+			maxLat = append(maxLat, ft.extent.max.lat)
 		}
 	}
-	if len(minX) == 0 {
-		return geo::emptyBox()
+	if len(minLon) == 0 {
+		return geo::emptyLonLatBox()
 	}
 
 	const median = fn (values: []real): real {
 		sort(values, true)
 		return values[len(values) / 2]
 	}
-	return {{median(minX), median(minY)}, {median(maxX), median(maxY)}}
+	return {{median(minLon), median(minLat)}, {median(maxLon), median(maxLat)}}
 }
 
 // Requests
