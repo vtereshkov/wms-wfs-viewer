@@ -109,6 +109,7 @@ fn (this: ^FeatureJob) run(w: ^net::Worker) {
 	// Some servers return fewer features than requested and link the next page, so the pages are followed up to the limit.
 	// The responses are useless if the job has been cancelled or the layer has been requested again
 	features := []gml::Feature{}
+	truncated := false
 	url := this.layers.wfs.featureUrl(layer.name, this.layers.crs, this.box, maxFeatures)
 	for page := 0; url != "" && page < maxPages && len(features) < maxFeatures; page++ {
 		doc, err := ows::fetchXml(w, url)
@@ -130,12 +131,13 @@ fn (this: ^FeatureJob) run(w: ^net::Worker) {
 		}
 
 		features = append(features, pageFeatures)
-		url = len(pageFeatures) > 0 ? ows::nextPageUrl(&doc, url) : ""
+		truncated = ows::isTruncated(&doc)
+		url = len(pageFeatures) > 0 && !truncated ? ows::nextPageUrl(&doc, url) : ""
 	}
 
 	// Any link left means more features
 	layer.features = features
-	layer.truncated = len(features) >= maxFeatures || url != ""
+	layer.truncated = truncated || len(features) >= maxFeatures || url != ""
 	layer.loading = false
 	layer.error = ""
 	this.layers.dirty = true

@@ -845,7 +845,7 @@ fn (this: ^App) drawMap() {
 	if this.connecting {
 		this.drawHint("Connecting…")
 	} else if this.layers != null && this.layers.numVisible() > 0 && !this.layers.isViewSmallEnough(&this.view) {
-		this.drawHint(sprintf("Zoom in to a view smaller than %s m to load features", grouped(features::maxSpan, 0)))
+		this.drawHint(sprintf("Zoom in to a view smaller than %s km to load features", grouped(features::maxSpan / 1000, 0)))
 	}
 
 	canvas::endScissor()

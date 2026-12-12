@@ -437,8 +437,20 @@ fn nextPageUrl*(doc: ^xml::Node, requestUrl: str): str {
 	return ""
 }
 
-// Returns the message of an OGC exception report, or an empty string if `doc` is not an exception report
+// True if the server has cut a WFS 2.0 GetFeature response short, reporting it in the feature collection
+fn isTruncated*(doc: ^xml::Node): bool {
+	if root := doc.child("FeatureCollection"); root != null {
+		return root.child("truncatedResponse") != null
+	}
+	return false
+}
+
+// Returns the message of an OGC exception report, or an empty string if `doc` is not an exception report.
+// A feature collection is not one, though it may hold a report on its truncation
 fn exceptionText*(doc: ^xml::Node): str {
+	if doc.child("FeatureCollection") != null {
+		return ""
+	}
 	if e := doc.find("ExceptionText"); e != null {
 		return e.text
 	}

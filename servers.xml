@@ -30,4 +30,9 @@
     <server name="Netherlands"
         wms="https://service.pdok.nl/hwh/luchtfotorgb/wms/v1_0"
         wfs="https://service.pdok.nl/kadaster/kadastralekaart/wfs/v5_0"/>
+
+    <!-- Shaded relief (DMR 5G), cadastral parcels -->
+    <server name="Czech Republic"
+        wms="https://ags.cuzk.gov.cz/arcgis2/services/dmr5g/ImageServer/WMSServer"
+        wfs="https://services.cuzk.gov.cz/wfs/inspire-cp-wfs.asp"/>
 </servers>
